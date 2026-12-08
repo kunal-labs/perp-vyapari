@@ -53,6 +53,39 @@ pub struct AlertEngine {
 
 const HOURS_PER_YEAR: f64 = 24.0 * 365.0;
 
+/// e.g. `xyz:NVDA SHORT 3 · entry 180 · mark 182 · uPnL -6 · liq 230 (26.4% away) · no exchange-side stop`
+fn no_stop_message(p: &venue_proto::v1::Position, side: &str, szi: f64) -> String {
+    let num = |s: &str| s.parse::<f64>().ok().map(fmt_num);
+    let mut parts = vec![format!(
+        "{} {} {}",
+        p.symbol,
+        side.to_ascii_uppercase(),
+        fmt_num(szi.abs())
+    )];
+    if let Some(e) = num(&p.entry_price) {
+        parts.push(format!("entry {e}"));
+    }
+    if let Some(m) = num(&p.mark_price) {
+        parts.push(format!("mark {m}"));
+    }
+    if let Some(u) = num(&p.unrealized_pnl) {
+        parts.push(format!("uPnL {u}"));
+    }
+    match (
+        p.liquidation_price.parse::<f64>(),
+        p.mark_price.parse::<f64>(),
+    ) {
+        (Ok(liq), Ok(mark)) if mark > 0.0 => parts.push(format!(
+            "liq {} ({:.1}% away)",
+            fmt_num(liq),
+            (mark - liq).abs() / mark * 100.0
+        )),
+        _ => parts.push("no liquidation price".into()),
+    }
+    parts.push("no exchange-side stop".into());
+    parts.join(" · ")
+}
+
 impl AlertEngine {
     pub fn evaluate(
         &mut self,
@@ -74,7 +107,7 @@ impl AlertEngine {
                     "NO_STOP".into(),
                     p.symbol.clone(),
                     Severity::Warn,
-                    format!("{} {side} {} has no exchange-side stop", p.symbol, p.size),
+                    no_stop_message(&p, side, szi),
                 ));
             }
             if let (Ok(mark), Ok(liq)) = (
@@ -215,6 +248,22 @@ mod tests {
         let ev = e.evaluate(&snapshot("default"), &Thresholds::default(), &[], 1);
         assert!(ev.raised.is_empty());
         assert_eq!(codes(&ev.active), vec!["NO_STOP:ETH"]);
+    }
+
+    #[test]
+    fn no_stop_message_has_entry_mark_pnl_and_liq() {
+        let ev =
+            AlertEngine::default().evaluate(&snapshot("default"), &Thresholds::default(), &[], 0);
+        let msg = &ev.raised[0].alert.message;
+        // ETH short 2 @ 3000, mark 3050, uPnL -100, no liquidation price in the fixture.
+        assert_eq!(msg, "ETH SHORT 2 · entry 3000 · mark 3050 · uPnL -100 · no liquidation price · no exchange-side stop");
+
+        let mut p = snapshot("default").positions().remove(0); // BTC long
+        p.has_exchange_stop = false;
+        assert_eq!(
+            no_stop_message(&p, "long", 0.1),
+            "BTC LONG 0.1 · entry 59000 · mark 59205 · uPnL 20.5 · liq 56000 (5.4% away) · no exchange-side stop"
+        );
     }
 
     #[test]
