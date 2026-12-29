@@ -3,7 +3,10 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{bail, Context, Result};
-use teloxide::{prelude::*, types::ParseMode};
+use teloxide::{
+    prelude::*,
+    types::{MessageId, ParseMode, ThreadId},
+};
 use tokio_stream::StreamExt;
 use tracing::{info, warn};
 use venue_proto::v1::{event, StreamEventsRequest};
@@ -40,19 +43,58 @@ pub fn parse_owner(raw: Option<String>) -> Result<Owner> {
     Ok(Owner(id))
 }
 
-/// Only the owner, only in a private chat. Everything else is silently ignored.
-pub fn is_owner_dm(msg: &Message, owner: Owner) -> bool {
-    msg.chat.is_private() && msg.from.as_ref().is_some_and(|u| u.id.0 == owner.0)
+/// Where alerts and fills are posted: a chat (the owner's DM by default, or a group)
+/// and optionally a forum topic in that group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dest {
+    pub chat: i64,
+    pub thread: Option<i32>,
 }
 
-async fn send(bot: &Bot, owner: Owner, text: String) {
+/// `TELEGRAM_CHAT_ID` (e.g. `-1004339119014` for a supergroup) and `TELEGRAM_THREAD_ID`
+/// (forum topic id, e.g. `16`). Without a chat id, notifications go to the owner's DM.
+pub fn parse_dest(owner: Owner, chat: Option<String>, thread: Option<String>) -> Result<Dest> {
+    let chat = match chat.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => owner.0 as i64,
+        Some(c) => c
+            .parse()
+            .map_err(|_| anyhow::anyhow!("TELEGRAM_CHAT_ID must be a numeric chat id"))?,
+    };
+    let thread = match thread.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(t) => {
+            let id: i32 = t
+                .parse()
+                .map_err(|_| anyhow::anyhow!("TELEGRAM_THREAD_ID must be a numeric topic id"))?;
+            if id <= 0 {
+                bail!("TELEGRAM_THREAD_ID must be positive");
+            }
+            Some(id)
+        }
+    };
+    if thread.is_some() && chat > 0 {
+        bail!("TELEGRAM_THREAD_ID needs TELEGRAM_CHAT_ID set to a group (negative id)");
+    }
+    Ok(Dest { chat, thread })
+}
+
+/// Commands are accepted only from the owner, either in a private chat with the bot or in
+/// the configured notification group. Everything else is silently ignored.
+pub fn accepts(msg: &Message, owner: Owner, dest: Dest) -> bool {
+    let from_owner = msg.from.as_ref().is_some_and(|u| u.id.0 == owner.0);
+    from_owner && (msg.chat.is_private() || msg.chat.id.0 == dest.chat)
+}
+
+async fn send(bot: &Bot, chat: i64, thread: Option<i32>, text: String) {
     for chunk in split_message(&text, 4000) {
-        if let Err(e) = bot
-            .send_message(ChatId(owner.0 as i64), chunk)
-            .parse_mode(ParseMode::Html)
-            .await
-        {
-            warn!(error = %e, "telegram send failed");
+        let mut req = bot
+            .send_message(ChatId(chat), chunk)
+            .parse_mode(ParseMode::Html);
+        if let Some(t) = thread {
+            req = req.message_thread_id(ThreadId(MessageId(t)));
+        }
+        if let Err(e) = req.await {
+            warn!(error = %e, chat, thread, "telegram send failed");
         }
     }
 }
@@ -77,6 +119,7 @@ pub fn split_message(text: &str, max: usize) -> Vec<String> {
 pub async fn run(
     bot: Bot,
     owner: Owner,
+    dest: Dest,
     app: App,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
@@ -84,23 +127,28 @@ pub async fn run(
         .get_me()
         .await
         .context("telegram getMe failed (bad token?)")?;
-    info!(bot = %me.username(), "telegram connected");
+    info!(bot = %me.username(), chat = dest.chat, thread = dest.thread, "telegram connected");
 
     for name in app.venue_names() {
-        tokio::spawn(forward_events(bot.clone(), owner, app.clone(), name));
+        tokio::spawn(forward_events(bot.clone(), dest, app.clone(), name));
     }
 
     let app = Arc::new(app);
     let handler = Update::filter_message().endpoint(
-        |bot: Bot, msg: Message, owner: Owner, app: Arc<App>| async move {
-            if !is_owner_dm(&msg, owner) {
+        |bot: Bot, msg: Message, owner: Owner, dest: Dest, app: Arc<App>| async move {
+            if !accepts(&msg, owner, dest) {
                 let from = msg.from.as_ref().map(|u| u.id.0).unwrap_or_default();
-                warn!(from, chat = msg.chat.id.0, "ignored message from non-owner");
+                warn!(
+                    from,
+                    chat = msg.chat.id.0,
+                    "ignored message (not the owner, or not an allowed chat)"
+                );
                 return respond(());
             }
             if let Some(text) = msg.text() {
                 if let Some(reply) = app.handle(text).await {
-                    send(&bot, owner, reply).await;
+                    // Reply where the command was sent (DM, group, or the same forum topic).
+                    send(&bot, msg.chat.id.0, msg.thread_id.map(|t| t.0 .0), reply).await;
                 }
             }
             respond(())
@@ -108,7 +156,7 @@ pub async fn run(
     );
 
     let mut dispatcher = Dispatcher::builder(bot, handler)
-        .dependencies(dptree::deps![owner, app])
+        .dependencies(dptree::deps![owner, dest, app])
         .build();
     let token = dispatcher.shutdown_token();
     tokio::spawn(async move {
@@ -124,7 +172,7 @@ pub async fn run(
 
 /// Subscribe to one venue's event stream forever, pushing user-facing events to the owner.
 /// Reconnects with backoff and tells the owner when a venue goes silent / comes back.
-async fn forward_events(bot: Bot, owner: Owner, app: App, name: String) {
+async fn forward_events(bot: Bot, dest: Dest, app: App, name: String) {
     const SILENT_AFTER: Duration = Duration::from_secs(60);
     let mut backoff = Duration::from_secs(1);
     let mut down_since: Option<tokio::time::Instant> = None;
@@ -141,7 +189,8 @@ async fn forward_events(bot: Bot, owner: Owner, app: App, name: String) {
                 if told_down {
                     send(
                         &bot,
-                        owner,
+                        dest.chat,
+                        dest.thread,
                         format!(
                             "✅ <b>{}</b> venue service reachable again",
                             format::esc(&name)
@@ -160,7 +209,7 @@ async fn forward_events(bot: Bot, owner: Owner, app: App, name: String) {
                                 }
                             }
                             if let Some(text) = format::event(&name, &ev) {
-                                send(&bot, owner, text).await;
+                                send(&bot, dest.chat, dest.thread, text).await;
                             }
                         }
                         Ok(Some(Err(s))) => {
@@ -184,7 +233,8 @@ async fn forward_events(bot: Bot, owner: Owner, app: App, name: String) {
         if !told_down && since.elapsed() >= SILENT_AFTER {
             send(
                 &bot,
-                owner,
+                dest.chat,
+                dest.thread,
                 format!(
                     "⚠️ <b>{}</b> venue service unreachable for over a minute; alerts paused",
                     format::esc(&name)
@@ -228,15 +278,75 @@ mod tests {
         let mk = |from: u64, chat_type: &str| -> Message {
             serde_json::from_value(serde_json::json!({
                 "message_id": 1, "date": 0,
-                "chat": {"id": from as i64, "type": chat_type, "title": "t", "first_name": "x"},
+                // Private chat ids equal the user id; group ids are negative.
+                "chat": {"id": if chat_type == "private" { from as i64 } else { -5 }, "type": chat_type, "title": "t", "first_name": "x"},
                 "from": {"id": from, "is_bot": false, "first_name": "x"},
                 "text": "/pos"
             }))
             .unwrap()
         };
-        assert!(is_owner_dm(&mk(42, "private"), Owner(42)));
-        assert!(!is_owner_dm(&mk(7, "private"), Owner(42)));
-        assert!(!is_owner_dm(&mk(42, "group"), Owner(42)));
+        let dm = Dest {
+            chat: 42,
+            thread: None,
+        };
+        assert!(accepts(&mk(42, "private"), Owner(42), dm));
+        assert!(!accepts(&mk(7, "private"), Owner(42), dm));
+        assert!(
+            !accepts(&mk(42, "group"), Owner(42), dm),
+            "group not configured"
+        );
+    }
+
+    #[test]
+    fn owner_accepted_in_configured_group_only() {
+        let msg = |from: u64, chat: i64| -> Message {
+            serde_json::from_value(serde_json::json!({
+                "message_id": 5, "date": 0, "message_thread_id": 16, "is_topic_message": true,
+                "chat": {"id": chat, "type": "supergroup", "title": "Kunal xChange", "is_forum": true},
+                "from": {"id": from, "is_bot": false, "first_name": "x"},
+                "text": "/pos@VyapariAgent"
+            }))
+            .unwrap()
+        };
+        let group = Dest {
+            chat: -1004339119014,
+            thread: Some(16),
+        };
+        assert!(accepts(&msg(42, -1004339119014), Owner(42), group));
+        assert_eq!(msg(42, -1004339119014).thread_id.map(|t| t.0 .0), Some(16));
+        assert!(
+            !accepts(&msg(7, -1004339119014), Owner(42), group),
+            "other members ignored"
+        );
+        assert!(
+            !accepts(&msg(42, -1009999999999), Owner(42), group),
+            "other groups ignored"
+        );
+    }
+
+    #[test]
+    fn destination_parsing() {
+        let o = Owner(523450312);
+        assert_eq!(
+            parse_dest(o, None, None).unwrap(),
+            Dest {
+                chat: 523450312,
+                thread: None
+            }
+        );
+        assert_eq!(
+            parse_dest(o, Some("-1004339119014".into()), Some("16".into())).unwrap(),
+            Dest {
+                chat: -1004339119014,
+                thread: Some(16)
+            }
+        );
+        assert!(parse_dest(o, Some("kunal-xchange".into()), None).is_err());
+        assert!(parse_dest(o, Some("-1004339119014".into()), Some("0".into())).is_err());
+        assert!(
+            parse_dest(o, None, Some("16".into())).is_err(),
+            "topic needs a group"
+        );
     }
 
     #[test]

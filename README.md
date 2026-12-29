@@ -20,7 +20,7 @@ Telegram  <->  gateway (Rust)  <-- gRPC: proto/venue.proto -->  venue-hl (Rust) 
 
 ## Telegram commands
 
-The bot answers only its owner (by numeric Telegram user id) in a private chat, and ignores everyone else. `[venue]` is optional; leave it out to query all venues.
+The bot answers only its owner (by numeric Telegram user id), in a private chat or in the configured notification group, and ignores everyone else. Alerts and fills go to `TELEGRAM_CHAT_ID`/`TELEGRAM_THREAD_ID` when set (a group forum topic), otherwise to the owner's DM. Anyone in that group can *see* the alerts, but only the owner can run commands. `[venue]` is optional; leave it out to query all venues.
 
 Hyperliquid positions and orders are read from **every perp dex**: the main one plus HIP-3 dexes such as `xyz` (stocks, commodities). HIP-3 markets use their full name, e.g. `/alert xyz:NVDA above 200`. A bare name like `gold` works when it is unique across dexes; otherwise the bot lists the matches.
 
@@ -102,10 +102,12 @@ MANAGED=1 make run                    # managed: also mounts the agent key file 
 | `VENUES` | yes | — | Comma list of `name=url`, e.g. `hl=http://venue-hl:50051` |
 | `TELEGRAM_TOKEN_FILE` | yes | — | File containing the bot token |
 | `TELEGRAM_OWNER_ID` | yes | — | Numeric Telegram user id allowed to use the bot |
+| `TELEGRAM_CHAT_ID` | no | owner's DM | Chat for alerts and fills. Supergroup ids are negative: `t.me/c/4339119014/16` is `-1004339119014` |
+| `TELEGRAM_THREAD_ID` | no | — | Forum topic in that group (`16` in the example above) |
 
 **compose** (`deploy/.env`):
 - Venue: `HL_ADDRESS`, `HL_TESTNET`, the alert thresholds, `HL_AGENT_KEY_HOST_FILE` (managed mode only).
-- Gateway: `TELEGRAM_OWNER_ID`, `TELEGRAM_TOKEN_HOST_FILE`.
+- Gateway: `TELEGRAM_OWNER_ID`, `TELEGRAM_TOKEN_HOST_FILE`, and optionally `TELEGRAM_CHAT_ID` and `TELEGRAM_THREAD_ID`.
 - Both: `RUST_LOG`.
 
 The Telegram token is mounted into the gateway only. Exchange keys are mounted into the venue service only. Secret files can stay `chmod 600`: `make run` maps the container user to you (on Podman through `deploy/compose.podman.yaml`; on Docker by running as your user ID).
