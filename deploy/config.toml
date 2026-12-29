@@ -20,6 +20,10 @@ hl_agent_key = ""                                # -> venue-hl only; empty = rea
 cpu = "0.5"
 memory = "256Mi"
 telegram_owner_id = "523450312"
+# Where alerts and fills are posted. Empty = owner's DM. Commands from the owner are
+# also accepted in this group (replies go to the topic the command was sent in).
+notify_chat_id = "-1004339119014"   # "Kunal xChange" supergroup (t.me/c/4339119014)
+notify_thread_id = "16"             # forum topic t.me/c/4339119014/16
 rust_log = "info,teloxide=warn"
 
 [venue_hl]

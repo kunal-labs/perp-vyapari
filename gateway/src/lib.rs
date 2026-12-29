@@ -5,6 +5,8 @@
 //! | `VENUES`              | yes      | Comma list `name=url`, e.g. `hl=http://venue-hl:50051`  |
 //! | `TELEGRAM_TOKEN_FILE` | yes      | File containing the bot token                          |
 //! | `TELEGRAM_OWNER_ID`   | yes      | Numeric Telegram user id allowed to use the bot        |
+//! | `TELEGRAM_CHAT_ID`    | no       | Chat for alerts/fills (default: owner DM); group ids are negative |
+//! | `TELEGRAM_THREAD_ID`  | no       | Forum topic id in that group                           |
 
 pub mod app;
 pub mod commands;

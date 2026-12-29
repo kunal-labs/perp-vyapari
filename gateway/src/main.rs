@@ -33,6 +33,11 @@ async fn main() -> Result<()> {
 
     let venues = parse_venues(&std::env::var("VENUES").context("VENUES is required")?)?;
     let owner = telegram::parse_owner(std::env::var("TELEGRAM_OWNER_ID").ok())?;
+    let dest = telegram::parse_dest(
+        owner,
+        std::env::var("TELEGRAM_CHAT_ID").ok(),
+        std::env::var("TELEGRAM_THREAD_ID").ok(),
+    )?;
     let token = telegram::read_token(
         &std::env::var("TELEGRAM_TOKEN_FILE").context("TELEGRAM_TOKEN_FILE is required")?,
     )?;
@@ -49,5 +54,5 @@ async fn main() -> Result<()> {
     }
 
     let app = App::new(&venues)?;
-    telegram::run(Bot::new(token), owner, app, shutdown_signal()).await
+    telegram::run(Bot::new(token), owner, dest, app, shutdown_signal()).await
 }

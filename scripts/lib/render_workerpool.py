@@ -39,6 +39,8 @@ def manifest(c, tag):
             "VENUES": "hl=http://127.0.0.1:50051",
             "TELEGRAM_OWNER_ID": gw["telegram_owner_id"],
             "TELEGRAM_TOKEN_FILE": "/run/secrets/telegram/token",
+            "TELEGRAM_CHAT_ID": gw.get("notify_chat_id", ""),
+            "TELEGRAM_THREAD_ID": gw.get("notify_thread_id", ""),
             "RUST_LOG": gw["rust_log"],
         }),
         "resources": {"limits": {"cpu": str(gw["cpu"]), "memory": gw["memory"]}},

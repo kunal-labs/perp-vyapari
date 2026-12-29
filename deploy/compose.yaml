@@ -29,6 +29,8 @@ services:
       VENUES: hl=http://venue-hl:50051
       TELEGRAM_OWNER_ID: ${TELEGRAM_OWNER_ID:?set TELEGRAM_OWNER_ID in deploy/.env}
       TELEGRAM_TOKEN_FILE: /run/secrets/telegram_token
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_THREAD_ID: ${TELEGRAM_THREAD_ID:-}
       RUST_LOG: ${RUST_LOG:-info}
     secrets:
       - telegram_token
