@@ -2,15 +2,41 @@
 
 use std::sync::Arc;
 
-use axum::{extract::State, routing::post, Json, Router};
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    response::Response,
+    routing::{get, post},
+    Json, Router,
+};
 use serde_json::{json, Value};
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::{
+    net::TcpListener,
+    sync::{broadcast, Mutex},
+};
 
 /// Canned responses keyed by `/info` request `type`, or `type|dex` for HIP-3 dex requests.
 /// Mutable so tests can change state.
-#[derive(Clone, Default)]
+///
+/// Also serves a fake WebSocket at `/ws`: it records subscriptions, answers pings, and
+/// forwards anything sent with [`FakeHl::push`] to every connected client.
+#[derive(Clone)]
 pub struct FakeHl {
     pub responses: Arc<Mutex<std::collections::HashMap<String, Value>>>,
+    pub subscriptions: Arc<Mutex<Vec<Value>>>,
+    ws_tx: broadcast::Sender<String>,
+}
+
+impl Default for FakeHl {
+    fn default() -> Self {
+        Self {
+            responses: Arc::default(),
+            subscriptions: Arc::default(),
+            ws_tx: broadcast::channel(64).0,
+        }
+    }
 }
 
 pub const STATE: &str = r#"{"marginSummary":{"accountValue":"320.5","totalNtlPos":"6000.0","totalRawUsd":"-5679.5","totalMarginUsed":"300.0"},
@@ -83,6 +109,7 @@ impl FakeHl {
         m.insert("metaAndAssetCtxs|flx".into(), json!([{"universe": []}, []]));
         Self {
             responses: Arc::new(Mutex::new(m)),
+            ..Default::default()
         }
     }
 
@@ -90,11 +117,66 @@ impl FakeHl {
     pub async fn start(&self) -> String {
         let app = Router::new()
             .route("/info", post(info))
+            .route("/ws", get(ws_upgrade))
             .with_state(self.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         url
+    }
+}
+
+impl FakeHl {
+    /// Set a canned REST response (`type` or `type|dex`).
+    pub async fn set(&self, key: &str, v: Value) {
+        self.responses.lock().await.insert(key.to_string(), v);
+    }
+
+    /// Send a server message to every connected WebSocket client.
+    pub fn push(&self, msg: Value) {
+        let _ = self.ws_tx.send(msg.to_string());
+    }
+
+    pub async fn subscription_count(&self) -> usize {
+        self.subscriptions.lock().await.len()
+    }
+}
+
+async fn ws_upgrade(State(fake): State<FakeHl>, up: WebSocketUpgrade) -> Response {
+    up.on_upgrade(move |socket| ws_session(fake, socket))
+}
+
+async fn ws_session(fake: FakeHl, mut socket: WebSocket) {
+    let mut rx = fake.ws_tx.subscribe();
+    loop {
+        tokio::select! {
+            out = rx.recv() => match out {
+                Ok(text) => {
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            },
+            inc = socket.recv() => match inc {
+                Some(Ok(Message::Text(t))) => {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap_or(Value::Null);
+                    match v["method"].as_str() {
+                        Some("subscribe") => {
+                            fake.subscriptions.lock().await.push(v["subscription"].clone());
+                            let ack = json!({"channel": "subscriptionResponse", "data": v});
+                            let _ = socket.send(Message::Text(ack.to_string().into())).await;
+                        }
+                        Some("ping") => {
+                            let _ = socket.send(Message::Text(r#"{"channel":"pong"}"#.into())).await;
+                        }
+                        _ => {}
+                    }
+                }
+                Some(Ok(_)) => {}
+                _ => return,
+            },
+        }
     }
 }
 

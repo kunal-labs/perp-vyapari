@@ -8,7 +8,9 @@
 //! | `VENUE_LISTEN_ADDR`   | no       | gRPC listen address (default `0.0.0.0:50051`)         |
 //! | `HEARTBEAT_SECS`      | no       | Event-stream heartbeat interval (default `15`)        |
 //! | `HL_API_URL`          | no       | Override API base URL (default: mainnet/testnet)      |
-//! | `POLL_SECS`           | no       | Account poll interval for alerts/fills (default `10`) |
+//! | `POLL_SECS`           | no       | REST poll interval while the WebSocket is down (default `10`) |
+//! | `RECONCILE_SECS`      | no       | Full REST refresh interval while the WebSocket is up (default `60`) |
+//! | `HL_WS_URL`           | no       | Override WebSocket URL (default: derived from the API URL) |
 //! | `LIQ_ALERT_PCT`       | no       | Alert when mark is within this % of liq (default `5`) |
 //! | `FUNDING_ALERT_APR_PCT` | no     | Alert when paying funding above this APR % (default `100`) |
 //! | `ALERT_REPEAT_MINS`   | no       | Repeat interval for ongoing alerts (default `30`)     |
@@ -45,6 +47,8 @@ pub struct Config {
     pub heartbeat: Duration,
     pub api_url: String,
     pub poll: Duration,
+    pub reconcile: Duration,
+    pub ws_url: String,
     pub thresholds: Thresholds,
 }
 
@@ -105,6 +109,13 @@ impl Config {
         if poll_secs == 0 {
             bail!("POLL_SECS must be > 0");
         }
+        let reconcile_secs: u64 = parse_or(&get, "RECONCILE_SECS", 60)?;
+        if reconcile_secs == 0 {
+            bail!("RECONCILE_SECS must be > 0");
+        }
+        let ws_url = get("HL_WS_URL")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| crate::ws::ws_url(&api_url));
         let liq: f64 = parse_or(&get, "LIQ_ALERT_PCT", 5.0)?;
         let funding: f64 = parse_or(&get, "FUNDING_ALERT_APR_PCT", 100.0)?;
         let repeat_mins: i64 = parse_or(&get, "ALERT_REPEAT_MINS", 30)?;
@@ -120,6 +131,8 @@ impl Config {
             heartbeat: Duration::from_secs(heartbeat_secs),
             api_url,
             poll: Duration::from_secs(poll_secs),
+            reconcile: Duration::from_secs(reconcile_secs),
+            ws_url,
             thresholds: Thresholds {
                 liq_distance_pct: liq,
                 funding_apr_pct: funding,
@@ -191,6 +204,8 @@ mod tests {
         assert_eq!(c.heartbeat, Duration::from_secs(15));
         assert_eq!(c.api_url, hl::MAINNET_URL);
         assert_eq!(c.poll, Duration::from_secs(10));
+        assert_eq!(c.reconcile, Duration::from_secs(60));
+        assert_eq!(c.ws_url, "wss://api.hyperliquid.xyz/ws");
         assert_eq!(c.thresholds.liq_distance_pct, 5.0);
     }
 

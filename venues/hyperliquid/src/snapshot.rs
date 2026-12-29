@@ -6,7 +6,7 @@
 //! (stocks, commodities). Each has its own clearinghouse state, open orders and
 //! markets. A snapshot merges all of them into one account view.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
 use futures::future::try_join_all;
@@ -68,19 +68,34 @@ pub struct Snapshot {
     pub abstraction: String,
 }
 
-impl Snapshot {
+/// Mutable per-dex view of the account, kept current by the WebSocket feed and refreshed
+/// in full by periodic REST reconciliation. `snapshot()` turns it into a [`Snapshot`].
+#[derive(Debug, Clone, Default)]
+pub struct Live {
+    pub states: BTreeMap<String, ClearinghouseState>,
+    pub orders: BTreeMap<String, Vec<FrontendOrder>>,
+    pub metas: BTreeMap<String, (Meta, Vec<AssetCtx>)>,
+    pub spot: Option<SpotState>,
+    pub abstraction: String,
+    /// Latest mid prices from the WebSocket (`"BTC"`, `"xyz:NVDA"`, ...).
+    pub mids: HashMap<String, String>,
+}
+
+impl Live {
+    /// Full REST fetch: every dex's clearinghouse state; orders and markets for dexes with
+    /// positions (plus `scope`).
     pub async fn fetch(client: &InfoClient, user: &str, scope: &Scope) -> Result<Self> {
         let dexes = client.perp_dexes().await?;
         let states =
             try_join_all(dexes.iter().map(|d| client.clearinghouse_state(user, d))).await?;
+        let states: BTreeMap<String, ClearinghouseState> =
+            dexes.iter().cloned().zip(states).collect();
 
-        // Dexes that need markets (marks, funding) and orders (stop detection).
-        let mut active: BTreeSet<String> = BTreeSet::from([String::new()]);
-        for (d, s) in dexes.iter().zip(&states) {
-            if !s.asset_positions.is_empty() {
-                active.insert(d.clone());
-            }
-        }
+        let mut live = Live {
+            states,
+            ..Default::default()
+        };
+        let mut active = live.active_dexes();
         active.extend(
             scope
                 .extra_dexes
@@ -88,10 +103,10 @@ impl Snapshot {
                 .filter(|d| dexes.contains(d))
                 .cloned(),
         );
-        let order_dexes: Vec<&String> = if scope.all_orders {
-            dexes.iter().collect()
+        let order_dexes: Vec<String> = if scope.all_orders {
+            dexes.clone()
         } else {
-            active.iter().collect()
+            active.iter().cloned().collect()
         };
 
         let (spot, abstraction, orders, metas) = tokio::try_join!(
@@ -100,13 +115,51 @@ impl Snapshot {
             try_join_all(order_dexes.iter().map(|d| client.open_orders(user, d))),
             try_join_all(active.iter().map(|d| client.meta_and_ctxs(d))),
         )?;
-        Ok(Self::from_dexes(
-            states,
-            spot,
-            orders.into_iter().flatten().collect(),
-            metas,
-            abstraction,
-        ))
+        live.spot = Some(spot);
+        live.abstraction = abstraction;
+        live.orders = order_dexes.into_iter().zip(orders).collect();
+        live.metas = active.into_iter().zip(metas).collect();
+        Ok(live)
+    }
+
+    /// Main dex plus every dex where the account holds a position.
+    pub fn active_dexes(&self) -> BTreeSet<String> {
+        let mut a = BTreeSet::from([String::new()]);
+        for (d, s) in &self.states {
+            if !s.asset_positions.is_empty() {
+                a.insert(d.clone());
+            }
+        }
+        a
+    }
+
+    /// Replace everything except WebSocket mids (which are newer than any REST marks).
+    pub fn replace_from(&mut self, fresh: Live) {
+        let mids = std::mem::take(&mut self.mids);
+        *self = fresh;
+        self.mids = mids;
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let mut snap = Snapshot::from_dexes(
+            self.states.values().cloned().collect(),
+            self.spot.clone().unwrap_or(SpotState { balances: vec![] }),
+            self.orders.values().flatten().cloned().collect(),
+            self.metas.values().cloned().collect(),
+            self.abstraction.clone(),
+        );
+        // Live mids take precedence for marks; they also give prices for markets on dexes
+        // we hold nothing on (price alerts). Funding stays from the last REST refresh.
+        for (coin, mid) in &self.mids {
+            snap.markets.entry(coin.clone()).or_default().mark_px = mid.clone();
+        }
+        snap
+    }
+}
+
+impl Snapshot {
+    pub async fn fetch(client: &InfoClient, user: &str, scope: &Scope) -> Result<Self> {
+        Ok(Live::fetch(client, user, scope).await?.snapshot())
     }
 
     /// Build from several dexes' responses.

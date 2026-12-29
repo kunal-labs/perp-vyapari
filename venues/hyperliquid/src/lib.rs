@@ -8,6 +8,7 @@ pub mod service;
 pub mod snapshot;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod ws;
 
 use std::{sync::Arc, time::SystemTime};
 
