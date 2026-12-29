@@ -42,6 +42,11 @@ Hyperliquid positions and orders are read from **every perp dex**: the main one 
 - Price alerts.
 - Venue outages.
 
+**How updates arrive:** the Hyperliquid service holds one WebSocket connection and subscribes, on every perp dex, to account state, open orders and prices, plus your fills and order updates.
+- Changes are pushed within about a second. An order change triggers a quick refresh of that dex's orders, including stop details.
+- A full REST refresh runs on every (re)connect and every `RECONCILE_SECS`, so nothing relies on the stream alone.
+- If the WebSocket drops, the service reconnects with backoff and polls REST every `POLL_SECS` in the meantime.
+
 Ongoing conditions repeat every `ALERT_REPEAT_MINS` while they last. Price alerts live in memory and are lost on restart.
 
 ## Access modes
@@ -90,7 +95,9 @@ MANAGED=1 make run                    # managed: also mounts the agent key file 
 | `VENUE_LISTEN_ADDR` | no | `0.0.0.0:50051` | gRPC listen address |
 | `HEARTBEAT_SECS` | no | `15` | Heartbeat interval on the event stream |
 | `HL_API_URL` | no | mainnet or testnet | Override the Hyperliquid API base URL |
-| `POLL_SECS` | no | `10` | How often the account is checked for alerts and fills |
+| `POLL_SECS` | no | `10` | REST polling interval, used only while the WebSocket feed is down |
+| `RECONCILE_SECS` | no | `60` | Full REST refresh interval while the WebSocket feed is up (safety net) |
+| `HL_WS_URL` | no | derived from the API URL | Override the Hyperliquid WebSocket URL |
 | `LIQ_ALERT_PCT` | no | `5` | Alert when mark is within this % of liquidation |
 | `FUNDING_ALERT_APR_PCT` | no | `100` | Alert when the position pays funding above this annualised % |
 | `ALERT_REPEAT_MINS` | no | `30` | Repeat interval for ongoing alerts |

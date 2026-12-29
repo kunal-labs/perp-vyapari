@@ -100,6 +100,16 @@ impl HyperliquidVenue {
         )))
     }
 
+    /// Serve from the live view while the WebSocket feed is up; otherwise fetch over REST.
+    async fn current(&self) -> Result<Snapshot, Status> {
+        if self.shared.ws_connected.load(Ordering::Relaxed) {
+            if let Some(s) = self.shared.live.read().await.clone() {
+                return Ok(s);
+            }
+        }
+        self.snapshot(Scope::default()).await
+    }
+
     async fn snapshot(&self, scope: Scope) -> Result<Snapshot, Status> {
         Snapshot::fetch(&self.client, &self.cfg.address, &scope)
             .await
@@ -141,7 +151,7 @@ impl VenueService for HyperliquidVenue {
         &self,
         _: Request<ListPositionsRequest>,
     ) -> Result<Response<ListPositionsResponse>, Status> {
-        let s = self.snapshot(Scope::default()).await?;
+        let s = self.current().await?;
         Ok(Response::new(ListPositionsResponse {
             positions: s.positions(),
             as_of_ms: s.state.time,

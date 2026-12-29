@@ -51,6 +51,7 @@ def manifest(c, tag):
         "HL_TESTNET": str(hl["testnet"]).lower(),
         "VENUE_LISTEN_ADDR": "127.0.0.1:50051",
         "POLL_SECS": hl["poll_secs"],
+        "RECONCILE_SECS": hl.get("reconcile_secs", 60),
         "LIQ_ALERT_PCT": hl["liq_alert_pct"],
         "FUNDING_ALERT_APR_PCT": hl["funding_alert_apr_pct"],
         "ALERT_REPEAT_MINS": hl["alert_repeat_mins"],

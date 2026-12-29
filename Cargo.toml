@@ -17,6 +17,7 @@ serde_json = "1"
 teloxide = { version = "0.17", default-features = false, features = ["macros", "rustls", "ctrlc_handler"] }
 prost = "0.14"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "net"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tokio-stream = { version = "0.1", features = ["net", "sync"] }
 tonic = "0.14"
 tonic-prost = "0.14"

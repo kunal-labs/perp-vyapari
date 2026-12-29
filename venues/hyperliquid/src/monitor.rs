@@ -1,34 +1,47 @@
-//! Background monitor: polls the account, evaluates alerts, emits fills.
+//! Background monitor: keeps a live view of the account, evaluates alerts, emits fills.
+//!
+//! Data sources, in order of preference:
+//! 1. Hyperliquid WebSocket (`ws.rs`): positions, order changes, fills and prices pushed
+//!    as they happen. Order changes trigger a targeted REST refresh of that dex's orders.
+//! 2. REST reconciliation: a full refresh on every (re)connect and every `RECONCILE_SECS`,
+//!    so nothing depends on the stream alone.
+//! 3. REST polling every `POLL_SECS` (positions *and* fills) while the WebSocket is down.
+//!
 //! Events fan out to every `StreamEvents` subscriber via a broadcast channel.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 use tracing::{info, warn};
 use venue_proto::v1::{event, Alert, Event, Fill, PriceAlert, Severity};
 
-use crate::alerts::Raised;
-
 use crate::{
-    alerts::{AlertEngine, Thresholds},
+    alerts::{AlertEngine, Raised, Thresholds},
     config::Config,
     hl::{dex_of, InfoClient, UserFill},
     now_ms,
-    snapshot::{Scope, Snapshot},
+    snapshot::{Live, Scope, Snapshot},
+    ws::{self, WsEvent},
 };
 
 /// State shared between the gRPC service and the monitor.
 pub struct Shared {
     pub price_alerts: Mutex<Vec<PriceAlert>>,
-    /// Conditions true as of the last successful poll; replayed to new subscribers.
+    /// Conditions true as of the last evaluation; replayed to new subscribers.
     pub active_alerts: Mutex<Vec<Raised>>,
+    /// Some data source (WebSocket or REST) is currently healthy.
     pub connected: AtomicBool,
+    /// The WebSocket feed is up, so `live` is current to within about a second.
+    pub ws_connected: AtomicBool,
+    /// Latest evaluated snapshot (served to read RPCs while the feed is up).
+    pub live: RwLock<Option<Snapshot>>,
     pub events: broadcast::Sender<Event>,
 }
 
@@ -39,6 +52,8 @@ impl Shared {
             price_alerts: Mutex::new(Vec::new()),
             active_alerts: Mutex::new(Vec::new()),
             connected: AtomicBool::new(false),
+            ws_connected: AtomicBool::new(false),
+            live: RwLock::new(None),
             events,
         })
     }
@@ -55,77 +70,247 @@ impl Shared {
 
 const FAILS_BEFORE_ALERT: u32 = 3;
 
+struct Monitor {
+    cfg: Config,
+    client: InfoClient,
+    shared: Arc<Shared>,
+    th: Thresholds,
+    engine: AlertEngine,
+    live: Live,
+    have_baseline: bool,
+    ws_up: bool,
+    rest_fails: u32,
+    alerted_down: bool,
+    dirty: bool,
+    pending_orders: BTreeSet<String>,
+    fills_cursor: i64,
+    seen_fills: HashSet<(u64, i64)>,
+}
+
 pub async fn run(cfg: Config, client: InfoClient, shared: Arc<Shared>) {
-    let th: Thresholds = cfg.thresholds.clone();
-    let mut engine = AlertEngine::default();
-    let mut tick = tokio::time::interval(cfg.poll);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut fails: u32 = 0;
-    // Start from "now" so a restart does not replay history as new fills.
-    let mut fills_cursor = now_ms();
-    let mut seen_tids: HashSet<(u64, i64)> = HashSet::new();
+    let (tx, mut rx) = mpsc::channel::<WsEvent>(1024);
+    let feed = tokio::spawn(ws::run(
+        cfg.ws_url.clone(),
+        cfg.address.clone(),
+        client.clone(),
+        tx,
+    ));
+
+    let mut m = Monitor {
+        th: cfg.thresholds.clone(),
+        cfg,
+        client,
+        shared,
+        engine: AlertEngine::default(),
+        live: Live::default(),
+        have_baseline: false,
+        ws_up: false,
+        rest_fails: 0,
+        alerted_down: false,
+        dirty: false,
+        pending_orders: BTreeSet::new(),
+        // Start from "now" so a restart does not replay history as new fills.
+        fills_cursor: now_ms(),
+        seen_fills: HashSet::new(),
+    };
+    let mut reconcile = tokio::time::interval(m.cfg.reconcile);
+    let mut fallback = tokio::time::interval(m.cfg.poll);
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    for t in [&mut reconcile, &mut fallback, &mut tick] {
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    }
 
     loop {
-        tick.tick().await;
-        // Price alerts on HIP-3 markets (e.g. xyz:NVDA) need that dex's prices too.
-        let scope = Scope {
-            all_orders: false,
-            extra_dexes: shared
-                .price_alerts
-                .lock()
-                .await
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Some(ev) => m.on_ws(ev).await,
+                None => break,
+            },
+            _ = reconcile.tick() => m.reconcile().await,
+            _ = fallback.tick(), if !m.ws_up => {
+                m.reconcile().await;
+                m.poll_fills().await;
+            }
+            _ = tick.tick() => {
+                m.refresh_pending_orders().await;
+                if m.dirty {
+                    m.evaluate().await;
+                }
+            }
+        }
+    }
+    feed.abort();
+}
+
+impl Monitor {
+    async fn on_ws(&mut self, ev: WsEvent) {
+        match ev {
+            WsEvent::Connected => {
+                self.ws_up = true;
+                self.shared.ws_connected.store(true, Ordering::Relaxed);
+                // Anything may have changed while disconnected: full refresh and fill catch-up.
+                self.reconcile().await;
+                self.poll_fills().await;
+            }
+            WsEvent::Disconnected(why) => {
+                if self.ws_up {
+                    info!(reason = %why, "websocket down; falling back to REST polling");
+                }
+                self.ws_up = false;
+                self.shared.ws_connected.store(false, Ordering::Relaxed);
+            }
+            WsEvent::State { dex, state } => {
+                let new_dex =
+                    !state.asset_positions.is_empty() && !self.live.metas.contains_key(&dex);
+                self.live.states.insert(dex.clone(), *state);
+                if new_dex {
+                    // First position on this dex: fetch its orders (stops) and markets.
+                    self.pending_orders.insert(dex);
+                }
+                self.dirty = true;
+            }
+            WsEvent::OrdersChanged { dex } => {
+                self.pending_orders.insert(dex);
+            }
+            WsEvent::Fills(fills) => self.emit_fills(fills),
+            WsEvent::Mids(mids) => {
+                self.live.mids.extend(mids);
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn scope(&self, price_alert_dexes: Vec<String>) -> Scope {
+        // Keep fetching orders for any dex we already track orders on (e.g. a resting entry
+        // limit with SL/TP on a dex with no position yet).
+        let mut extra = price_alert_dexes;
+        extra.extend(
+            self.live
+                .orders
                 .iter()
-                .map(|a| dex_of(&a.symbol).to_string())
-                .collect(),
-        };
-        match Snapshot::fetch(&client, &cfg.address, &scope).await {
-            Ok(snap) => {
-                if fails >= FAILS_BEFORE_ALERT {
+                .filter(|(_, o)| !o.is_empty())
+                .map(|(d, _)| d.clone()),
+        );
+        Scope {
+            all_orders: false,
+            extra_dexes: extra,
+        }
+    }
+
+    async fn reconcile(&mut self) {
+        let alert_dexes: Vec<String> = self
+            .shared
+            .price_alerts
+            .lock()
+            .await
+            .iter()
+            .map(|a| dex_of(&a.symbol).to_string())
+            .collect();
+        let scope = self.scope(alert_dexes);
+        match Live::fetch(&self.client, &self.cfg.address, &scope).await {
+            Ok(fresh) => {
+                self.live.replace_from(fresh);
+                self.have_baseline = true;
+                self.rest_fails = 0;
+                if self.alerted_down {
+                    self.alerted_down = false;
                     info!("hyperliquid API recovered");
-                    shared.emit(
+                    self.shared.emit(
                         Severity::Info,
                         event::Kind::Alert(api_alert("Hyperliquid API reachable again")),
                     );
                 }
-                fails = 0;
-                shared.connected.store(true, Ordering::Relaxed);
-
-                let pending = shared.price_alerts.lock().await.clone();
-                let ev = engine.evaluate(&snap, &th, &pending, now_ms());
-                if !ev.fired_price_alerts.is_empty() {
-                    let fired = ev.fired_price_alerts;
-                    shared
-                        .price_alerts
-                        .lock()
-                        .await
-                        .retain(|a| !fired.contains(&a.alert_id));
-                }
-                *shared.active_alerts.lock().await = ev.active;
-                for r in ev.raised {
-                    shared.emit(r.severity, event::Kind::Alert(r.alert));
-                }
+                self.dirty = true;
             }
             Err(e) => {
-                fails += 1;
-                shared.connected.store(false, Ordering::Relaxed);
-                warn!(error = %format!("{e:#}"), fails, "snapshot failed");
-                if fails == FAILS_BEFORE_ALERT {
-                    shared.emit(
+                self.rest_fails += 1;
+                warn!(error = %format!("{e:#}"), fails = self.rest_fails, ws = self.ws_up, "reconcile failed");
+                // With the WebSocket up we still have live data; only alert when blind.
+                if !self.ws_up && self.rest_fails >= FAILS_BEFORE_ALERT && !self.alerted_down {
+                    self.alerted_down = true;
+                    self.shared.emit(
                         Severity::Warn,
                         event::Kind::Alert(api_alert(&format!("Hyperliquid API failing: {e:#}"))),
                     );
                 }
-                continue;
             }
         }
+        self.shared
+            .connected
+            .store(self.ws_up || self.rest_fails == 0, Ordering::Relaxed);
+    }
 
-        match client.fills_since(&cfg.address, fills_cursor).await {
-            Ok(fills) => {
-                for f in new_fills(fills, &mut fills_cursor, &mut seen_tids) {
-                    shared.emit(Severity::Info, event::Kind::Fill(map_fill(&f)));
+    /// Targeted refresh of orders (and markets, for newly active dexes) after a change.
+    async fn refresh_pending_orders(&mut self) {
+        if self.pending_orders.is_empty() || !self.have_baseline {
+            return;
+        }
+        for dex in std::mem::take(&mut self.pending_orders) {
+            match self.client.open_orders(&self.cfg.address, &dex).await {
+                Ok(o) => {
+                    self.live.orders.insert(dex.clone(), o);
+                    self.dirty = true;
+                }
+                Err(e) => {
+                    warn!(dex = %dex, error = %format!("{e:#}"), "orders refresh failed; will retry");
+                    self.pending_orders.insert(dex);
+                    continue;
                 }
             }
+            if self.live.active_dexes().contains(&dex) && !self.live.metas.contains_key(&dex) {
+                match self.client.meta_and_ctxs(&dex).await {
+                    Ok(meta) => {
+                        self.live.metas.insert(dex, meta);
+                    }
+                    Err(e) => warn!(error = %format!("{e:#}"), "markets refresh failed"),
+                }
+            }
+        }
+    }
+
+    async fn poll_fills(&mut self) {
+        match self
+            .client
+            .fills_since(&self.cfg.address, self.fills_cursor)
+            .await
+        {
+            Ok(f) => self.emit_fills(f),
             Err(e) => warn!(error = %format!("{e:#}"), "fills poll failed"),
+        }
+    }
+
+    fn emit_fills(&mut self, fills: Vec<UserFill>) {
+        // Ignore anything older than our start/cursor (e.g. replays after reconnect).
+        let fills: Vec<UserFill> = fills
+            .into_iter()
+            .filter(|f| f.time >= self.fills_cursor)
+            .collect();
+        for f in new_fills(fills, &mut self.fills_cursor, &mut self.seen_fills) {
+            self.shared
+                .emit(Severity::Info, event::Kind::Fill(map_fill(&f)));
+        }
+    }
+
+    async fn evaluate(&mut self) {
+        if !self.have_baseline {
+            return;
+        }
+        self.dirty = false;
+        let snap = self.live.snapshot();
+        let pending = self.shared.price_alerts.lock().await.clone();
+        let ev = self.engine.evaluate(&snap, &self.th, &pending, now_ms());
+        if !ev.fired_price_alerts.is_empty() {
+            let fired = ev.fired_price_alerts;
+            self.shared
+                .price_alerts
+                .lock()
+                .await
+                .retain(|a| !fired.contains(&a.alert_id));
+        }
+        *self.shared.active_alerts.lock().await = ev.active;
+        *self.shared.live.write().await = Some(snap);
+        for r in ev.raised {
+            self.shared.emit(r.severity, event::Kind::Alert(r.alert));
         }
     }
 }
